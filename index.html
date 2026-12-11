@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Barcode scanner</title>
+<meta name="theme-color" content="#0d1117">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+/* Live barcode scanner: reads EAN/UPC codes from the camera and hands them to the Training Log (#scan-<code>). */
+:root{--blue:#5b8cff;--ink:#f2f4f8;--mute:#a7adb8;--bg:#0d1117;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{position:fixed;inset:0;display:grid;grid-template-rows:auto 1fr auto}
+header{padding:calc(env(safe-area-inset-top) + 12px) 18px 10px;display:flex;justify-content:space-between;align-items:center;gap:10px}
+h1{font-size:20px;margin:0}
+.stage{position:relative;overflow:hidden;background:#000}
+video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.frame{position:absolute;left:8%;right:8%;top:50%;height:32%;transform:translateY(-50%);border-radius:18px;box-shadow:0 0 0 9999px rgba(0,0,0,.45);border:3px solid rgba(255,255,255,.85)}
+.frame.hit{border-color:#3ddc84}
+.laser{position:absolute;left:6%;right:6%;top:50%;height:2px;background:#ff4d4d;opacity:.8;animation:sweep 1.6s ease-in-out infinite alternate}
+@keyframes sweep{from{transform:translateY(-40px)}to{transform:translateY(40px)}}
+@media (prefers-reduced-motion:reduce){.laser{animation:none}}
+.msg{position:absolute;left:0;right:0;bottom:16px;text-align:center;padding:0 18px;font-weight:600;text-shadow:0 1px 3px #000}
+footer{padding:14px 18px calc(env(safe-area-inset-bottom) + 16px);display:grid;gap:10px}
+button,a.btn{display:flex;align-items:center;justify-content:center;min-height:52px;border-radius:14px;border:0;font:600 17px system-ui,sans-serif;text-decoration:none;cursor:pointer}
+.btn{background:var(--blue);color:#0b1020}
+.ghost{background:#1c2330;color:var(--ink)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.icon{min-height:44px;padding:0 14px;background:#1c2330;color:var(--ink);font-size:15px}
+.icon[aria-pressed=true]{background:#f2c230;color:#111}
+form{display:none;gap:8px;grid-template-columns:1fr auto}
+form.on{display:grid}
+input{min-height:52px;border-radius:14px;border:1px solid #2d3646;background:#111722;color:var(--ink);font:18px system-ui,sans-serif;padding:0 14px}
+.found{display:none;text-align:center}
+.found.on{display:block}
+.code{font:700 28px/1.2 ui-monospace,Menlo,monospace;letter-spacing:.04em;margin:0 0 4px}
+.mute{color:var(--mute);font-size:14px;margin:0}
+.err{color:#ff8a8a}
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Scan for Training Log</h1><button class="icon" id="torch" type="button" aria-pressed="false" hidden>Light</button></header>
+  <div class="stage">
+    <video id="v" playsinline muted autoplay></video>
+    <div class="frame" id="frame" aria-hidden="true"><div class="laser"></div></div>
+    <p class="msg" id="msg" role="status">Starting the camera…</p>
+  </div>
+  <footer>
+    <div class="found" id="found"><p class="code" id="code"></p><p class="mute" id="opening">Opening your Training Log…</p></div>
+    <a class="btn" id="open" href="#" hidden>Add to Training Log</a>
+    <div class="row"><button class="ghost" id="again" type="button" hidden>Scan again</button><button class="ghost" id="type" type="button">Type the number</button></div>
+    <form id="tf"><input id="ti" inputmode="numeric" autocomplete="off" placeholder="Number under the barcode" aria-label="Barcode number"><button class="btn" type="submit" style="padding:0 18px">Go</button></form>
+  </footer>
+</main>
+<script>
+{
+const TL = 'https://claude.ai/artifact/152tQyLtN4GCAaEQ4FXgET';   // Dario's Training Log (private to him)
+const $ = id => document.getElementById(id);
+const v = $('v'), msg = $('msg');
+let stream = null, track = null, det = null, zx = null, busy = false, last = '', seen = 0, timer = null, done = false;
+const eanOk = c => { if (!/^(\d{8}|\d{12}|\d{13})$/.test(c)) return false; let s = 0; for (let i = c.length - 2, w = 3; i >= 0; i--, w = 4 - w) s += +c[i] * w; return (10 - s % 10) % 10 === +c.at(-1); };
+const say = (t, bad) => { msg.textContent = t; msg.className = 'msg' + (bad ? ' err' : ''); };
+
+let starting = false;
+async function start() {
+  if (starting || stream) return;
+  starting = true;
+  try { await start1(); } finally { starting = false; }
+}
+async function start1() {
+  done = false; last = ''; seen = 0;
+  $('found').classList.remove('on'); $('open').hidden = true; $('again').hidden = true; $('frame').classList.remove('hit');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { say('This browser can’t use the camera. Open this page in Chrome.', true); return; }
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: {ideal: 'environment'}, width: {ideal: 1920}, height: {ideal: 1080}}});
+  } catch (e) { say(e && e.name === 'NotAllowedError' ? 'Camera access was blocked. Allow the camera for this site in Chrome’s settings, then reload.' : 'The camera couldn’t start. Close other apps using it and reload.', true); return; }
+  v.srcObject = stream; await v.play().catch(() => {});
+  track = stream.getVideoTracks()[0];
+  try { await track.applyConstraints({advanced: [{focusMode: 'continuous'}]}); } catch (e) {}
+  const caps = track.getCapabilities ? track.getCapabilities() : {};
+  $('torch').hidden = !caps.torch;
+  if ('BarcodeDetector' in window) {
+    try { const f = await BarcodeDetector.getSupportedFormats(); if (f.includes('ean_13')) det = new BarcodeDetector({formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'].filter(x => f.includes(x))}); } catch (e) {}
+  }
+  if (!det) {
+    try {
+      await new Promise((ok, no) => { if (window.ZXing) return ok(); const s = document.createElement('script'); s.src = 'https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js'; s.onload = ok; s.onerror = no; document.head.append(s); });
+      const Z = window.ZXing; zx = new Z.MultiFormatReader();
+      zx.setHints(new Map([[Z.DecodeHintType.POSSIBLE_FORMATS, [Z.BarcodeFormat.EAN_13, Z.BarcodeFormat.EAN_8, Z.BarcodeFormat.UPC_A, Z.BarcodeFormat.UPC_E]], [Z.DecodeHintType.TRY_HARDER, true]]));
+    } catch (e) { say('The barcode reader couldn’t load. Check your connection and reload.', true); return; }
+  }
+  say('Point the camera at a barcode');
+  loop();
+}
+function stop() { clearTimeout(timer); if (stream) stream.getTracks().forEach(t => t.stop()); stream = null; track = null; }
+const canvas = document.createElement('canvas'), cx = canvas.getContext('2d', {willReadFrequently: true});
+async function read() {
+  if (!v.videoWidth) return null;
+  if (det) { const r = await det.detect(v); return r.length ? r[0].rawValue : null; }
+  const Z = window.ZXing, w = v.videoWidth, h = v.videoHeight, cw = Math.round(w * 0.84), ch = Math.round(h * 0.5);
+  const s = Math.min(1, 1200 / cw); canvas.width = Math.round(cw * s); canvas.height = Math.round(ch * s);
+  cx.drawImage(v, (w - cw) / 2, (h - ch) / 2, cw, ch, 0, 0, canvas.width, canvas.height);
+  try { return zx.decode(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(canvas)))).getText(); } catch (e) { return null; }
+}
+async function loop() {
+  if (done || !stream) return;
+  if (!busy) {
+    busy = true;
+    try {
+      const c = await read();
+      if (c && eanOk(c)) { if (c === last) seen++; else { last = c; seen = 1; } if (det || seen >= 2) return found(c); }
+    } catch (e) {}
+    busy = false;
+  }
+  timer = setTimeout(loop, det ? 90 : 180);
+}
+function found(c) {
+  done = true; busy = false;
+  try { navigator.vibrate && navigator.vibrate(80); } catch (e) {}
+  $('frame').classList.add('hit'); say('Got it');
+  $('code').textContent = c; $('found').classList.add('on');
+  const url = `${TL}#scan-${c}`; $('open').href = url; $('open').hidden = false; $('again').hidden = false;
+  stop();
+  setTimeout(() => { if (done) location.href = url; }, 700);
+}
+$('again').addEventListener('click', () => start());
+$('type').addEventListener('click', () => { $('tf').classList.toggle('on'); if ($('tf').classList.contains('on')) $('ti').focus(); });
+$('tf').addEventListener('submit', ev => { ev.preventDefault(); const c = $('ti').value.replace(/\D/g, ''); if (!eanOk(c)) { say('That number doesn’t check out. Compare it with the pack.', true); return; } found(c); });
+$('torch').addEventListener('click', async () => { if (!track) return; const on = $('torch').getAttribute('aria-pressed') !== 'true'; try { await track.applyConstraints({advanced: [{torch: on}]}); $('torch').setAttribute('aria-pressed', String(on)); } catch (e) {} });
+// Coming back from the Training Log (Back button) or reopening the app: scan again.
+window.addEventListener('pageshow', () => { if (!stream) start(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); else if (!done) start(); });
+}
+</script>
+</body>
+</html>

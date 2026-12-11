@@ -117,21 +117,52 @@ async function loop() {
   }
   timer = setTimeout(loop, det ? 90 : 180);
 }
-function found(c) {
+// Open Food Facts: the free, open product database (world.openfoodfacts.org). Its values per 100 g travel to the
+// Training Log inside the link, as a plain #name: letters, digits and hyphens only (text is base32).
+const B32 = 'abcdefghijklmnopqrstuvwxyz234567';
+function b32(t) {
+  let bits = 0, val = 0, out = '';
+  for (const byte of new TextEncoder().encode(t)) { val = (val << 8) | byte; bits += 8; while (bits >= 5) { out += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+  if (bits > 0) out += B32[(val << (5 - bits)) & 31];
+  return out;
+}
+const t10 = v => { v = +v; return isFinite(v) && v >= 0 ? String(Math.round(v * 10)) : null; };
+async function offLookup(c) {
+  const ctl = new AbortController(), tm = setTimeout(() => ctl.abort(), 6000);
+  try {
+    const r = await fetch(`https://world.openfoodfacts.org/api/v2/product/${c}.json?fields=product_name,product_name_hr,product_name_en,brands,nutriments,product_quantity,product_quantity_unit,serving_quantity,quantity`, {signal: ctl.signal});
+    if (!r.ok) return null;
+    const j = await r.json(), p = j && j.status === 1 && j.product; if (!p) return null;
+    const n = p.nutriments || {}, kcal = n['energy-kcal_100g'] ?? (n['energy-kj_100g'] != null ? n['energy-kj_100g'] / 4.184 : n.energy_100g != null ? n.energy_100g / 4.184 : null);
+    if (kcal == null) return null;
+    const name = String(p.product_name_hr || p.product_name || p.product_name_en || '').trim().slice(0, 50) || 'Product';
+    const brand = String(p.brands || '').split(',')[0].trim().slice(0, 25);
+    const unit = /ml|l$/i.test(String(p.product_quantity_unit || p.quantity || '')) ? 'm' : 'g';
+    const f = [['n', b32(name)], ['b', brand ? b32(brand) : null], ['k', t10(kcal)], ['p', t10(n.proteins_100g)], ['c', t10(n.carbohydrates_100g)], ['f', t10(n.fat_100g)], ['i', t10(n.fiber_100g)],
+      ['q', p.product_quantity > 0 && p.product_quantity < 20000 ? String(Math.round(p.product_quantity)) : null], ['s', p.serving_quantity > 0 && p.serving_quantity < 5000 ? String(Math.round(p.serving_quantity)) : null], ['u', unit]];
+    return {name, extra: f.filter(([, v]) => v).map(([k, v]) => `-${k}${v}`).join('')};
+  } catch (e) { return null; } finally { clearTimeout(tm); }
+}
+async function found(c) {
   done = true; busy = false;
   try { navigator.vibrate && navigator.vibrate(80); } catch (e) {}
   $('frame').classList.add('hit'); say('Got it');
-  $('code').textContent = c; $('found').classList.add('on');
-  const url = `${TL}#scan-${c}`; $('open').href = url; $('open').hidden = false; $('again').hidden = false;
+  $('code').textContent = c; $('found').classList.add('on'); $('opening').textContent = 'Looking it up in Open Food Facts…';
   stop();
-  setTimeout(() => { if (done) location.href = url; }, 700);
+  const off = await offLookup(c);
+  if (!done) return;
+  $('opening').textContent = off ? `${off.name}: opening your Training Log…` : 'Not in Open Food Facts: opening your Training Log, where you photograph the label once…';
+  const url = `${TL}#scan-${c}${off ? off.extra : ''}`; $('open').href = url; $('open').hidden = false; $('again').hidden = false;
+  setTimeout(() => { if (done) location.href = url; }, off ? 700 : 1500);
 }
 $('again').addEventListener('click', () => start());
 $('type').addEventListener('click', () => { $('tf').classList.toggle('on'); if ($('tf').classList.contains('on')) $('ti').focus(); });
 $('tf').addEventListener('submit', ev => { ev.preventDefault(); const c = $('ti').value.replace(/\D/g, ''); if (!eanOk(c)) { say('That number doesn’t check out. Compare it with the pack.', true); return; } found(c); });
 $('torch').addEventListener('click', async () => { if (!track) return; const on = $('torch').getAttribute('aria-pressed') !== 'true'; try { await track.applyConstraints({advanced: [{torch: on}]}); $('torch').setAttribute('aria-pressed', String(on)); } catch (e) {} });
 // Coming back from the Training Log (Back button) or reopening the app: scan again.
-window.addEventListener('pageshow', () => { if (!stream) start(); });
+// ?code=<barcode>: look a number up without the camera (the Training Log links here for a barcode it read from a photo).
+const qc = new URLSearchParams(location.search).get('code'); let qcUsed = false;
+window.addEventListener('pageshow', () => { if (qc && !qcUsed && eanOk(qc)) { qcUsed = true; history.replaceState(null, '', location.pathname); found(qc); } else if (!stream) start(); });
 document.addEventListener('visibilitychange', () => { if (document.hidden) stop(); else if (!done) start(); });
 }
 </script>
